@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 import argparse
+import shutil
 from distutils.util import strtobool
 
 
@@ -32,7 +33,10 @@ def parse_args():
                             help="If true, estimate motion")
     parser.add_argument("--sort", type=lambda x: bool(strtobool(x)), default=False, nargs="?", const=True,
                             help="If true, sort the data")
-    
+    parser.add_argument("--work-dir", type=str, default=None,
+                            help="Local folder for intermediate files (preprocess binary, kilosort4* outputs). "
+                                 "If not given, everything is written next to the recording as before.")
+
     args = parser.parse_args()
     return args
 
@@ -142,14 +146,39 @@ def plot_sorting_summary(sorter_path):
         plt.close()
 
 
+def find_existing(name, work_folder, probe_folder):
+    """Return the path of folder `name` if it exists in the work folder or in the
+    recording (probe) folder, checking the work folder first. Return None otherwise."""
+    for folder in (work_folder, probe_folder):
+        if (folder / name).exists():
+            return folder / name
+    return None
+
+
+def copy_if_changed(src, dst):
+    """copy_function for shutil.copytree: skip files that already exist at the destination
+    with the same size and modification time, so reruns don't re-copy large binaries."""
+    if os.path.exists(dst):
+        s, d = os.stat(src), os.stat(dst)
+        if s.st_size == d.st_size and abs(s.st_mtime - d.st_mtime) < 2:
+            return dst
+    return shutil.copy2(src, dst)
+
+
 if __name__ == "__main__":
     args = parse_args()
     n_jobs = 10
     process_name = f"{args.process_time}"
     print(process_name)
     print(f"Looking for recording in: {args.f}")
+    if args.work_dir is not None:
+        print(f"Intermediate files (preprocess, kilosort4*) will be written to: {Path(args.work_dir)}/<probe folder name>")
+        print(f"At the end of each probe, preprocess and kilosort4* folders will be copied back to the recording folder "
+              f"(kilosort4* without *.dat/*.bin/*.raw).")
+    else:
+        print(f"Intermediate files (preprocess, kilosort4*) will be written next to the recording (no --work-dir given).")
     base_folder = Path(args.f)
-    folder_name = args.f.split('/')[-1]
+    folder_name = base_folder.name  # works with both / and \ separators
     print(f"Assuming binaries are in: {folder_name}")
     # Get folder name and binary streams
     spikeglx_folder = base_folder / (folder_name +'_g0/')
@@ -161,6 +190,13 @@ if __name__ == "__main__":
     for probe_i in range(len(subfolders)):
         print(f"Processing probe {probe_i + 1}/{len(subfolders)}")
         probe_folder = subfolders[probe_i]
+        # Folder for heavy intermediate files (preprocess binary, kilosort4* outputs)
+        if args.work_dir is not None:
+            work_folder = Path(args.work_dir) / probe_folder.name
+        else:
+            work_folder = probe_folder
+        work_folder.mkdir(parents=True, exist_ok=True)
+        print(f"Intermediate files for this probe go to: {work_folder}")
         # Get the streams in the folder
         stream_names, stream_ids = si.get_neo_streams('spikeglx', probe_folder)
         print(F"Found the following streams:", stream_names)
@@ -182,8 +218,9 @@ if __name__ == "__main__":
         # Preprocess the data
         if args.preprocess:
             print('Preprocessing the data')
-            if not (probe_folder / 'preprocess').exists():
-                #(probe_folder / 'preprocess').mkdir()
+            existing_preprocess = find_existing('preprocess', work_folder, probe_folder)
+            if existing_preprocess is None:
+                #(work_folder / 'preprocess').mkdir()
                 rec1 = si.highpass_filter(raw_rec, freq_min=400.)
                 bad_channel_ids, channel_labels = si.detect_bad_channels(rec1)
                 rec2 = rec1.remove_channels(bad_channel_ids)
@@ -219,11 +256,11 @@ if __name__ == "__main__":
                 plt.close()
 
                 job_kwargs = dict(n_jobs=n_jobs, chunk_duration='1s', progress_bar=True)
-                rec = rec.save(folder= probe_folder / 'preprocess', format='binary', **job_kwargs)
+                rec = rec.save(folder= work_folder / 'preprocess', format='binary', **job_kwargs)
 
             else: 
-                print('Preprocess folder already exists')
-                rec = si.read_binary_folder(probe_folder / 'preprocess')
+                print(f'Preprocess folder already exists: {existing_preprocess}')
+                rec = si.read_binary_folder(existing_preprocess)
                 print(rec)
 
         if len(args.motion) != 0:
@@ -232,12 +269,13 @@ if __name__ == "__main__":
             from spikeinterface.sortingcomponents.peak_detection import detect_peaks
             from spikeinterface.sortingcomponents.peak_localization import localize_peaks
 
-            if not (probe_folder / 'preprocess').exists():
+            existing_preprocess = find_existing('preprocess', work_folder, probe_folder)
+            if existing_preprocess is None:
                 print('No preprocess folder found. Run pre-processing on data!')
                 assert False
             else:
-                print('Found preprocess folder. Estimating motion from preprocessed data!')
-                rec = si.read_binary_folder(probe_folder / 'preprocess')
+                print(f'Found preprocess folder ({existing_preprocess}). Estimating motion from preprocessed data!')
+                rec = si.read_binary_folder(existing_preprocess)
                 print(rec)
 
             # Estimate motion
@@ -369,24 +407,28 @@ if __name__ == "__main__":
             ##############################
             # Sort KiloSort4 from raw data
             ##############################
-            if (probe_folder / 'kilosort4').exists():
-                print('kilosort4 folder already exists, Anicha!')
+            existing_sort = find_existing('kilosort4', work_folder, probe_folder)
+            if existing_sort is not None:
+                print(f'kilosort4 folder already exists ({existing_sort}), Anicha!')
             else:
-                run_sorter(sorter_name='kilosort4', recording=raw_rec, folder= probe_folder / 'kilosort4',
+                run_sorter(sorter_name='kilosort4', recording=raw_rec, folder= work_folder / 'kilosort4',
                         nblocks= 3, batch_size= 60000, sig_interp= 20, verbose=True)
-                plot_sorting_summary(Path(probe_folder / 'kilosort4'))
+                plot_sorting_summary(Path(work_folder / 'kilosort4'))
             ######################################################################
-            if (probe_folder / 'preprocess').exists():
+            preprocess_folder = find_existing('preprocess', work_folder, probe_folder)
+            if preprocess_folder is not None:
+                print(f'Using preprocessed data from: {preprocess_folder}')
                 #######################################
                 # Sort KiloSort4 from preprocessed data
                 #######################################
-                if (probe_folder / 'kilosort4_pre').exists():
-                    print('kilosort4_pre folder already exists, Anicha!')
+                existing_sort = find_existing('kilosort4_pre', work_folder, probe_folder)
+                if existing_sort is not None:
+                    print(f'kilosort4_pre folder already exists ({existing_sort}), Anicha!')
                 else:
-                    rec = si.read_binary_folder(probe_folder / 'preprocess')
-                    run_sorter(sorter_name='kilosort4', recording=rec, folder= probe_folder / 'kilosort4_pre',
+                    rec = si.read_binary_folder(preprocess_folder)
+                    run_sorter(sorter_name='kilosort4', recording=rec, folder= work_folder / 'kilosort4_pre',
                             nblocks= 3, batch_size= 60000, sig_interp= 20, verbose=True)
-                    plot_sorting_summary(Path(probe_folder / 'kilosort4_pre'))
+                    plot_sorting_summary(Path(work_folder / 'kilosort4_pre'))
                 ######################################################################
                 # Sort KiloSort4 from preprocessed data and medicine motion estimation
                 ######################################################################
@@ -395,10 +437,11 @@ if __name__ == "__main__":
                     from spikeinterface.sortingcomponents.motion import motion_utils
                     # Sort KiloSort4 after motion correction
                     medicine_output_dir = Path(motion_folder / 'medicine')
-                    if (probe_folder / 'kilosort4_pre_medicine').exists():
-                        print('kilosort4_pre_medicine folder already exists, Anicha!')
+                    existing_sort = find_existing('kilosort4_pre_medicine', work_folder, probe_folder)
+                    if existing_sort is not None:
+                        print(f'kilosort4_pre_medicine folder already exists ({existing_sort}), Anicha!')
                     else:
-                        rec = si.read_binary_folder(probe_folder / 'preprocess')
+                        rec = si.read_binary_folder(preprocess_folder)
                         rec_float = si.astype(recording=rec, dtype="float32")
                         # Load motion estimated by MEDiCINe
                         motion = np.load(medicine_output_dir / 'motion.npy')
@@ -414,9 +457,9 @@ if __name__ == "__main__":
                             rec_float,
                             motion_object,
                             border_mode='force_extrapolate')
-                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= probe_folder / 'kilosort4_pre_medicine',
+                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= work_folder / 'kilosort4_pre_medicine',
                                     batch_size= 60000, verbose=True, do_correction= False)
-                        plot_sorting_summary(Path(probe_folder / 'kilosort4_pre_medicine'))
+                        plot_sorting_summary(Path(work_folder / 'kilosort4_pre_medicine'))
                 ##############################################################################
                 # Sort KiloSort4 from preprocessed data and decentralization motion estimation
                 ##############################################################################
@@ -425,10 +468,11 @@ if __name__ == "__main__":
                     from spikeinterface.sortingcomponents.motion import motion_utils
                     decenter_output_dir = Path(motion_folder / 'decenter')
                     # Sort KiloSort4 after motion correction
-                    if (probe_folder / 'kilosort4_pre_decenter').exists():
-                        print('kilosort4_pre_decenter folder already exists, Anicha!')
+                    existing_sort = find_existing('kilosort4_pre_decenter', work_folder, probe_folder)
+                    if existing_sort is not None:
+                        print(f'kilosort4_pre_decenter folder already exists ({existing_sort}), Anicha!')
                     else:
-                        rec = si.read_binary_folder(probe_folder / 'preprocess')
+                        rec = si.read_binary_folder(preprocess_folder)
                         rec_float = si.astype(recording=rec, dtype="float32")
                         # Load motion estimated by decentralization
                         displacement = np.load(decenter_output_dir / 'displacement.npy')[0]
@@ -444,9 +488,9 @@ if __name__ == "__main__":
                             rec_float,
                             motion_object,
                             border_mode='force_extrapolate')
-                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= probe_folder / 'kilosort4_pre_decenter',
+                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= work_folder / 'kilosort4_pre_decenter',
                                     batch_size= 60000, verbose=True, do_correction= False)
-                        plot_sorting_summary(Path(probe_folder / 'kilosort4_pre_decenter'))
+                        plot_sorting_summary(Path(work_folder / 'kilosort4_pre_decenter'))
                 ##############################################################################
                 # Sort KiloSort4 from preprocessed data and decentralization motion estimation
                 ##############################################################################
@@ -455,10 +499,11 @@ if __name__ == "__main__":
                     from spikeinterface.sortingcomponents.motion import motion_utils
                     decenter_output_dir = Path(motion_folder / 'lfp')
                     # Sort KiloSort4 after motion correction
-                    if (probe_folder / 'kilosort4_pre_lfp').exists():
-                        print('kilosort4_pre_lfp folder already exists, Anicha!')
+                    existing_sort = find_existing('kilosort4_pre_lfp', work_folder, probe_folder)
+                    if existing_sort is not None:
+                        print(f'kilosort4_pre_lfp folder already exists ({existing_sort}), Anicha!')
                     else:
-                        rec = si.read_binary_folder(probe_folder / 'preprocess')
+                        rec = si.read_binary_folder(preprocess_folder)
                         rec_float = si.astype(recording=rec, dtype="float32")
                         # Load motion estimated by decentralization
                         displacement = np.load(decenter_output_dir / 'displacement.npy')[0]
@@ -474,6 +519,25 @@ if __name__ == "__main__":
                             rec_float,
                             motion_object,
                             border_mode='force_extrapolate')
-                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= probe_folder / 'kilosort4_pre_lfp',
+                        run_sorter(sorter_name='kilosort4', recording=recording_motion_corrected, folder= work_folder / 'kilosort4_pre_lfp',
                                     batch_size= 60000, verbose=True, do_correction= False)
-                        plot_sorting_summary(Path(probe_folder / 'kilosort4_pre_lfp'))
+                        plot_sorting_summary(Path(work_folder / 'kilosort4_pre_lfp'))
+
+        ##############################################################################
+        # Copy every folder written to the local work folder back to the recording folder
+        # (preprocess and kilosort4*), so nothing stays only on the local disk
+        ##############################################################################
+        if args.work_dir is not None and work_folder != probe_folder:
+            for local_dir in sorted(work_folder.iterdir()):
+                if not local_dir.is_dir():
+                    continue
+                dest = probe_folder / local_dir.name
+                if local_dir.name == 'preprocess':
+                    # traces_cached_seg*.raw IS the preprocessed data, so copy everything
+                    ignore = None
+                else:
+                    ignore = shutil.ignore_patterns('*.dat', '*.bin', '*.raw')
+                print(f'Copying {local_dir} -> {dest}')
+                shutil.copytree(local_dir, dest, dirs_exist_ok=True, ignore=ignore,
+                                copy_function=copy_if_changed)
+            print(f'Copy back finished for {probe_folder.name}. Local files in {work_folder} were not deleted.')
